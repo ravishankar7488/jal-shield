@@ -9,6 +9,7 @@ use App\Models\Customer;
 use App\Models\Installation;
 use App\Models\Otp;
 use App\Services\RazorpayPaymentLinkService;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 
 
