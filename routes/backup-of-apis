@@ -1,0 +1,394 @@
+<?php
+
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+use App\Models\Partner;
+use App\Models\Order;
+use App\Models\Customer;
+use App\Models\Installation;
+use App\Models\Otp;
+
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+
+
+Route::get('/user', function (Request $request) {
+    return $request->user();
+})->middleware('auth:sanctum');
+
+
+//partner login
+Route::post('/partner/login/number', function (Request $request) {
+    $request->validate([
+            'phone' => 'required|digits:10',
+        ]);
+    $partner=Partner::where('phone', $request->phone)->first();
+    if (!$partner) {
+        return response()->json([
+            'message' => 'Phone number not registered',
+        ], 400);
+    }
+    
+        $otp = rand(1000, 9999);
+        $otp = Otp::create([
+            'number' => $request->phone,
+            'otp' => $otp,
+        ]);
+
+        return response()->json([
+            'message' => 'OTP generated successfully',
+            'otp' => $otp,
+            'phone' => $request->phone,
+        ], 201);
+});
+
+Route::post('/partner/login/otp', function (Request $request) {
+    $request->validate([
+        'otp' => 'required|digits:4',
+        'phone' => 'required|digits:10',
+    ]);
+
+
+    $auth_data=Otp::where('number', $request->phone)->first();
+    $partner = Partner::where('phone', $request->phone)->first();
+    if (! $auth_data ||  ($request->otp!= $auth_data->otp)) {
+        return response()->json([
+            'message' => 'Invalid Otp'
+        ], 401);
+    }
+    
+
+    if ($partner->status !== 'approved') {
+        return response()->json([
+            'message' => 'Your account is not approved yet'
+        ], 403);
+    }
+
+    $token = $partner->createToken('partner-token')->plainTextToken;
+
+    return response()->json([
+        'message' => 'Login successful',
+        'token' => $token,
+        'partner' => $partner,
+    ]);
+});
+
+Route::middleware('auth:sanctum')->group(function () {
+
+    Route::get('/partner/profile', function (Request $request) {
+        return response()->json($request->user());
+    });
+
+    Route::post('/customers/create', function (Request $request) {
+        $request->validate([
+            'name' => 'required|string|max:255',
+            'phone' => 'required|digits:10|unique:customers,phone',
+            'alternate_phone' => 'nullable|digits:10',
+            'address' => 'required|string',
+            'city' => 'required|string|max:100',
+            'state' => 'required|string|max:100',
+            'pincode' => 'required|digits:6',
+        ]);
+
+        $customer = Customer::create([
+            'name' => $request->name,
+            'phone' => $request->phone,
+            'alternate_phone' => $request->alternate_phone,
+            'address' => $request->address,
+            'city' => $request->city,
+            'state' => $request->state,
+            'pincode' => $request->pincode,
+            'created_by_partner_id' => $request->user()->id,
+        ]);
+
+        return response()->json([
+            'message' => 'Customer created successfully',
+            'customer' => $customer,
+        ], 201);
+    });
+
+    Route::post('/orders/create', function (Request $request) {
+
+        $request->validate([
+            'order_number' => 'required|string|unique:orders,order_number',
+            'customer_id' => 'required|exists:customers,id',
+            'product_type' => 'required|string|max:255',
+            'amount' => 'required|numeric|min:0',
+            'status' => 'nullable|in:created,installation_started,installation_completed,payment_pending,completed',
+            'payment_status' => 'nullable|in:pending,paid,failed',
+        ]);
+
+        $customer = Customer::where('id', $request->customer_id)
+            ->where('created_by_partner_id', $request->user()->id)
+            ->first();
+
+        if (!$customer) {
+            return response()->json([
+                'message' => 'Customer not found for this partner'
+            ], 403);
+        }
+
+        $order = Order::create([
+            'order_number' => $request->order_number,
+            'partner_id' => $request->user()->id,
+            'customer_id' => $request->customer_id,
+            'product_type' => $request->product_type,
+            'amount' => $request->amount,
+            'status' => $request->status ?? 'created',
+            'payment_status' => $request->payment_status ?? 'pending',
+        ]);
+
+        $installation = Installation::create([
+            'order_id' => $order->id,
+            'started_at' => null,
+            'completed_at' => null,
+            'before_image' => null,
+            'after_image' => null,
+            'remarks' => null,
+            'status' => 'started',
+        ]);
+
+        return response()->json([
+            'message' => 'Order and installation created successfully',
+            'order' => $order,
+            'installation' => $installation,
+        ], 201);
+    });
+
+    Route::post('/partner-logout', function (Request $request) {
+        if (!$request->user()) {
+        return response()->json([
+            'message' => 'User not authenticated'
+        ], 401);
+    }
+
+    $user = $request->user();
+
+    $user->currentAccessToken()->delete();
+
+    Otp::where('number', $user->phone)->delete();
+
+    return response()->json([
+        'message' => 'Logged out successfully'
+    ]);
+
+    });
+
+
+Route::post('/update-order-status/{id}', function (Request $request, $id) {
+
+    $request->validate([
+        'status' => 'required|in:created,installation_started,installation_completed,payment_pending,completed',
+    ]);
+
+    try {
+
+        $data = DB::transaction(function () use ($request, $id) {
+
+            $order = Order::where('id', $id)
+                ->where('partner_id', $request->user()->id)
+                ->first();
+
+            if (!$order) {
+                return null;
+            }
+
+            // Prevent completing order if payment not done
+            if ($request->status === 'completed' && $order->payment_status !== 'paid') {
+                throw new \Exception('Order payment is still pending, cannot complete order.');
+            }
+
+            // ================= INSTALLATION LOGIC =================
+            $installation = $order->installation;
+
+            if ($installation) {
+
+                if ($request->status === 'installation_started') {
+                    $installation->status = 'started';
+                    $installation->completed_at = null;
+
+                    if (!$installation->started_at) {
+                        $installation->started_at = now();
+                    }
+
+                    $installation->save();
+                }
+
+                if (in_array($request->status, ['installation_completed', 'payment_pending', 'completed'])) {
+                    $installation->status = 'completed';
+
+                    if (!$installation->started_at) {
+                        $installation->started_at = now();
+                    }
+
+                    if (!$installation->completed_at) {
+                        $installation->completed_at = now();
+                    }
+
+                    $installation->save();
+                }
+            }
+
+            // ================= PAYMENT LOGIC =================
+            if (in_array($request->status, ['installation_completed', 'payment_pending', 'completed'])) {
+
+                if (!$order->payments()->exists()) {
+                    \App\Models\Payment::create([
+                        'order_id' => $order->id,
+                        'payment_link_id' => 'pay_' . Str::uuid(),
+                        'payment_id' => null,
+                        'amount' => $order->amount,
+                        'status' => 'pending',
+                        'paid_at' => null,
+                    ]);
+                }
+
+                // keep payment_status pending unless handled by payment route
+                if ($order->payment_status !== 'paid') {
+                    $order->payment_status = 'pending';
+                }
+            }
+
+            // ✅ Update order status AFTER checks
+            $order->status = $request->status;
+            $order->save();
+
+            // ================= WARRANTY LOGIC =================
+            if ($request->status === 'completed') {
+                if (!$order->warranty) {
+                    \App\Models\Warranty::create([
+                        'order_id' => $order->id,
+                        'warranty_number' => 'WAR-' . strtoupper(uniqid()),
+                        'start_date' => now()->toDateString(),
+                        'end_date' => now()->addYear()->toDateString(),
+                        'status' => 'active',
+                    ]);
+                }
+            }
+
+            $order->load(['installation', 'payments', 'warranty']);
+
+            return [
+                'order' => $order,
+                'installation' => $order->installation,
+                'payments' => $order->payments,
+                'warranty' => $order->warranty,
+            ];
+        });
+
+        if (!$data) {
+            return response()->json([
+                'message' => 'Order not found for this partner'
+            ], 404);
+        }
+
+        return response()->json([
+            'message' => 'Order status updated successfully',
+            'data' => $data
+        ]);
+
+    } catch (\Exception $e) {
+        return response()->json([
+            'message' => $e->getMessage()
+        ], 400);
+    }
+});
+
+Route::post('/payment/{payment_link}', function (Request $request, $payment_link) {
+
+    $request->validate([
+        'status' => 'required|in:completed,rejected',
+    ]);
+
+    $data = DB::transaction(function () use ($request, $payment_link) {
+
+        // 1. Find payment using payment_link
+        $payment = \App\Models\Payment::where('payment_link_id', $payment_link)->first();
+
+        if (!$payment) {
+            return null;
+        }
+
+        // 2. Get related order
+        $order = \App\Models\Order::find($payment->order_id);
+
+        if (!$order) {
+            return null;
+        }
+        // 3. SECURITY CHECK (VERY IMPORTANT)
+        if ($order->partner_id != request()->user()->id) {
+            return 'unauthorized';
+        }
+
+        // 4. Update payment
+        if ($request->status === 'completed') {
+            $payment->status = 'paid';
+            $payment->paid_at = now();
+
+            // update order
+            $order->payment_status = 'paid';
+
+        } else {
+            $payment->status = 'failed';
+
+            // update order
+            $order->payment_status = 'failed';
+        }
+
+        $payment->save();
+        $order->save();
+
+        return [
+            'payment' => $payment,
+            'order' => $order
+        ];
+    });
+
+    if ($data === null) {
+        return response()->json([
+            'message' => 'Payment or Order not found'
+        ], 404);
+    }
+
+    if ($data === 'unauthorized') {
+        return response()->json([
+            'message' => 'Unauthorized access'
+        ], 403);
+    }
+
+    return response()->json([
+        'message' => 'Payment updated successfully',
+        'data' => $data
+    ]);
+});
+});
+
+
+
+Route::middleware('auth:sanctum')->get('/orders/list', function (Request $request) {
+
+    $orders = Order::with([
+        'customer',
+        'installation',
+        'warranty',
+        'payments'
+    ])
+    ->where('partner_id', $request->user()->id)
+    ->latest('id')
+    ->get();
+
+    return response()->json([
+        'message' => 'Orders fetched successfully',
+        'orders' => $orders
+    ]);
+});
+
+Route::middleware('auth:sanctum')->get('/orders/{id}', function (Request $request, $id) {
+    $order = Order::findOrFail($id);
+
+    return response()->json([
+        'message' => 'Orders fetched successfully',
+        'orders' => $order
+    ]);
+});
